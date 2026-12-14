@@ -1,0 +1,38 @@
+#!/bin/bash
+set -euo pipefail
+
+src=${1:?distribution checkout required}
+arch=${ARCH:?}
+sha=${DISTRIBUTION_SHA:?}
+[[ $sha =~ ^[0-9a-f]{40}$ && $(git -C "$src" rev-parse HEAD) == "$sha" ]] || {
+  echo "Expected distribution HEAD at full commit $sha" >&2
+  exit 1
+}
+case $arch in
+  amd64) machine=x86-64 ;;
+  arm64) machine=aarch64 ;;
+  *) exit 1 ;;
+esac
+
+out=$(mktemp -d)
+trap 'rm -rf "$out"' EXIT
+out=$(cd "$out" && pwd)
+archive="registry_${sha}_linux_${arch}.tar.gz"
+export GOTOOLCHAIN=local GOWORK=off CGO_ENABLED=0
+(cd "$src" && bash .github/scripts/build-registry.sh "$arch" "$out" "$sha")
+(
+  cd "$out"
+  # Bind the checksum to the exact archive being extracted.
+  [[ $(awk '{print $2}' "$archive.sha256") == "$archive" ]] || exit 1
+  sha256sum -c "$archive.sha256"
+  tar -xzf "$archive" registry
+  [[ -f registry && ! -L registry ]] || exit 1
+  # The linker can omit the unused full revision. Match the exact version
+  # string without executing a foreign-architecture binary.
+  LC_ALL=C strings -a registry | grep -Fx "3.1.4+sealos.${sha:0:12}"
+  sha256sum registry > registry.sha256
+  LC_ALL=C file registry | grep -E "ELF 64-bit LSB .*executable.*$machine"
+)
+install -m 0755 "$out/registry" ./registry
+sha256sum -c "$out/registry.sha256"
+cat "$out/registry.sha256"
